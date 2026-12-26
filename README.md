@@ -46,6 +46,30 @@ Here is the sample config file, I'm sure you can figure out how to use it.
    node dist/index.js
    ```
 
+## Dry run
+
+To see what would be deleted, without deleting anything:
+
+```bash
+npm run dry-run
+```
+
+It lists every post, like and repost a real run would delete, followed by the usual summary, including follower changes.  
+Nothing is deleted from your account, and `blue.db` and `config.json` are not changed.
+
+## Follow history
+
+Every run records who followed and unfollowed you. To see the history of one account:
+
+```bash
+npm run follow-history "someone.bsky.social"
+```
+
+or `node dist/index.js --follow-history "someone.bsky.social"`.
+This only reads the local database. Dates are when a run first noticed the change, in UTC.
+If you're upgrading from an older version, run `./create_db.sh` again to add the `follow_history` table to your existing database.
+Your current followers are added to it with the date they were first seen; earlier unfollows were not recorded.
+
 ## Sticky posts
 
 Sticky posts are never deleted, and neither are any replies under them (including replies added after the post was stuck).  

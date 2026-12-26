@@ -1,9 +1,16 @@
 import { AppBskyFeedPost, AppBskyFeedLike, AtUri, AppBskyFeedRepost, ComAtprotoRepoListRecords } from '@atproto/api'
+import { parseArgs } from 'node:util'
 import { Followers } from './followers'
+import { followHistory } from './history'
 import { Sticky } from './sticky'
 import { loadConfig, saveConfig, login } from './config'
 
 type ListRecord = ComAtprotoRepoListRecords.Record
+
+const USAGE = 'Usage: npm start | npm run dry-run | npm run follow-history <handle>'
+const options = parseOptions()
+// npm keeps --dry-run to itself in "npm start --dry-run", and only passes it on in the environment
+const DRY_RUN = options['dry-run'] === true || process.env.npm_config_dry_run === 'true'
 
 const config = loadConfig()
 
@@ -13,13 +20,39 @@ const OLDEST = new Date()
 OLDEST.setDate(OLDEST.getDate() - DAYS)
 
 
-main()
-    .then(() => {
-        // Successfully logged in
-    })
-    .catch((err) => {
-        console.error("Error during login:", err);
-    });
+const historyOf = options['follow-history']
+if (historyOf !== undefined) {
+    // Only reads the local database: no login, nothing is deleted
+    try {
+        console.log(followHistory(historyOf).join('\n'))
+    } catch (err) {
+        console.error(err instanceof Error ? err.message : err)
+        process.exitCode = 1
+    }
+} else {
+    main()
+        .then(() => {
+            // Successfully logged in
+        })
+        .catch((err) => {
+            console.error("Error during login:", err);
+        });
+}
+
+function parseOptions() {
+    try {
+        return parseArgs({
+            options: {
+                'dry-run': { type: 'boolean' },
+                'follow-history': { type: 'string' }
+            }
+        }).values
+    } catch (err) {
+        // Don't let a mistyped option delete things for real
+        console.error(`${err instanceof Error ? err.message : err}\n${USAGE}`)
+        process.exit(1)
+    }
+}
 
 async function main(){
     const { agent, did: session_did, handle: session_handle } = await login(config)
@@ -94,18 +127,23 @@ async function main(){
                         continue
                     }
                     const at_uri = new AtUri(record.uri)
-                    await agent.com.atproto.repo.deleteRecord({
-                        repo: session_handle,
-                        collection: collection.name,
-                        rkey: at_uri.rkey
-                    })
+                    if (DRY_RUN) {
+                        console.log(describe(collection.type, date, record, subject))
+                    } else {
+                        await agent.com.atproto.repo.deleteRecord({
+                            repo: session_handle,
+                            collection: collection.name,
+                            rkey: at_uri.rkey
+                        })
+                    }
                     counter[collection.type]++
                 } else {
                     done = true
                     break
                 }
             }
-            if (done ){
+            // Without a cursor the next request would start over from the first page
+            if (done || !res.data.cursor){
                 break
             }
             res = await agent.com.atproto.repo.listRecords({
@@ -120,7 +158,7 @@ async function main(){
     }
     const output: string[] = []
     
-    output.push(`Deleted ${counter.like} likes, ${counter.post} posts, and ${counter.repost} reposts.`)
+    output.push(`${DRY_RUN ? 'Dry run, nothing was changed. Would delete' : 'Deleted'} ${counter.like} likes, ${counter.post} posts, and ${counter.repost} reposts.`)
     if (kept > 0) {
         output.push(`Kept ${kept} sticky posts.`)
     }
@@ -129,13 +167,15 @@ async function main(){
     }
     
     // Fetch follower changes
-    const followers = new Followers(agent)
+    const followers = new Followers(agent, { dryRun: DRY_RUN })
     const changes = await followers.fetchChanges(config.previousFollowers)
     followers.close()
 
     // Save the new follower count to config
-    config.previousFollowers = changes.totalFollowers
-    saveConfig(config)
+    if (!DRY_RUN) {
+        config.previousFollowers = changes.totalFollowers
+        saveConfig(config)
+    }
 
     output.push(`You have ${changes.totalFollowers} followers.`)
     if (changes.followersDelta !== undefined && changes.followersDelta !== 0) {
@@ -163,4 +203,18 @@ async function main(){
     }
 
     console.log(output.join('<br/>'))
+}
+
+/** One line about a record a real run would delete. For likes and reposts, the link is to the post they are on. */
+function describe(type: string, date: Date, record: ListRecord, subject?: string): string {
+    const { hostname, rkey } = new AtUri(subject ?? record.uri)
+    const line = `Would delete ${type} from ${date.toISOString().slice(0, 10)}: https://bsky.app/profile/${hostname}/post/${rkey}`
+    if (type !== 'post') {
+        return line
+    }
+    const text = [...(record.value as AppBskyFeedPost.Record).text.replace(/\s+/g, ' ').trim()]
+    if (text.length === 0) {
+        return line
+    }
+    return `${line} "${text.length > 60 ? text.slice(0, 60).join('') + '…' : text.join('')}"`
 }

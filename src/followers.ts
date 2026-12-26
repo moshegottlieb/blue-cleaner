@@ -23,10 +23,20 @@ export interface FollowerChanges {
 export class Followers {
     private agent: AtpAgent
     private db: DatabaseSync
+    private dryRun: boolean
 
-    constructor(agent: AtpAgent, dbPath: string = 'blue.db') {
+    constructor(agent: AtpAgent, { dbPath = 'blue.db', dryRun = false }: { dbPath?: string, dryRun?: boolean } = {}) {
         this.agent = agent
-        this.db = new DatabaseSync(dbPath)
+        this.dryRun = dryRun
+        this.db = new DatabaseSync(dbPath, { readOnly: dryRun })
+        if (dryRun) {
+            // The temp table hides the real one for this connection, so all changes go to
+            // a throwaway copy, while the database file itself is open read only
+            this.db.exec(`
+                CREATE TEMP TABLE followers AS SELECT * FROM main.followers;
+                CREATE UNIQUE INDEX temp.followers_did ON followers (did);
+            `)
+        }
     }
 
     private run(sql: string, params: SQLInputValue[] = []): void {
@@ -132,8 +142,18 @@ export class Followers {
             'SELECT COUNT(*) as count FROM followers WHERE updated = 0'
         )
 
-        // Delete unfollowers so they don't appear again in subsequent runs
-        this.run('DELETE FROM followers WHERE updated = 0')
+        this.db.exec('BEGIN')
+        try {
+            if (!this.dryRun) {
+                this.recordHistory(now)
+            }
+            // Delete unfollowers so they don't appear again in subsequent runs
+            this.run('DELETE FROM followers WHERE updated = 0')
+            this.db.exec('COMMIT')
+        } catch (err) {
+            this.db.exec('ROLLBACK')
+            throw err
+        }
 
         return {
             followers: followersCount,
@@ -145,6 +165,25 @@ export class Followers {
             unfollowed: unfollowedCount,
             unfollowedSummary
         }
+    }
+
+    /** Adds this run's follows and unfollows to the history. */
+    private recordHistory(now: string): void {
+        // Any follower whose last event isn't a follow, so one missed by a failed run is still recorded
+        this.run(
+            `INSERT INTO follow_history (did, handle, displayName, event, created)
+             SELECT did, handle, displayName, 'follow', created
+             FROM followers f
+             WHERE COALESCE((SELECT event FROM follow_history h WHERE h.did = f.did ORDER BY id DESC LIMIT 1), '') <> 'follow'
+             ORDER BY created`
+        )
+        this.run(
+            `INSERT INTO follow_history (did, handle, displayName, event, created)
+             SELECT did, handle, displayName, 'unfollow', ?
+             FROM followers
+             WHERE updated = 0`,
+            [now]
+        )
     }
 
     close(): void {
